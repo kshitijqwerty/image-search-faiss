@@ -10,13 +10,19 @@ built in earlier phases. The handler's only jobs are:
 Business logic (embedding, search, path resolution) lives in
 embeddings/ and indexing/ — not here.
 
+Updated routes with:
+  - embedding cache (skip CLIP on repeat queries)
+  - metadata filtering (label + score)
+  - /metrics endpoint
+  - structured logging per request
+
 """
 
 import io
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from PIL import Image, UnidentifiedImageError
 
@@ -24,8 +30,16 @@ from api.dependencies import get_encoder, get_index, get_image_paths
 from api.schemas import HealthResponse, SearchResponse, SearchResult, StatsResponse
 from embeddings.clip_model import CLIPEncoder
 from embeddings.image_loader import build_transform
+from indexing.metadata import apply_filters
 from indexing.retrieval import retrieve
+from utils.cache import EmbeddingCache, image_hash
 from utils.config import CLIP_MODEL_NAME, EMBEDDING_DIM, TOP_K
+
+from utils.logger import get_logger
+
+router  = APIRouter()
+log     = get_logger(__name__)
+_cache  = EmbeddingCache()
 
 router = APIRouter()
 
@@ -34,6 +48,15 @@ _transform = build_transform()
 
 # accepted MIME types — reject non-images before touching the encoder
 _ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp", "image/bmp"}
+
+# ── simple in-process metrics counters ────────────────────────────────────
+_metrics: dict[str, float] = {
+    "requests_total":   0,
+    "requests_errors":  0,
+    "latency_sum_ms":   0.0,
+    "cache_hits":       0,
+    "cache_misses":     0,
+}
 
 
 # /health
@@ -70,16 +93,36 @@ def stats(
         top_k_default=TOP_K,
     )
 
+@router.get("/metrics", tags=["utility"])
+def metrics() -> dict:
+    """
+    Lightweight Prometheus-style metrics endpoint.
+
+    In production this would emit proper Prometheus format via
+    prometheus-fastapi-instrumentator. Here it returns JSON for
+    simplicity — the same data, easier to read in development.
+    """
+    total = _metrics["requests_total"]
+    return {
+        **_metrics,
+        "error_rate":       _metrics["requests_errors"] / total if total > 0 else 0.0,
+        "avg_latency_ms":   _metrics["latency_sum_ms"] / total if total > 0 else 0.0,
+        "cache_stats":      _cache.stats,
+    }
 
 # /search
 
 @router.post("/search", response_model=SearchResponse, tags=["retrieval"])
 async def search(
-    file:        UploadFile = File(..., description="Query image (JPEG/PNG/WebP)"),
-    k:           int        = TOP_K,
-    encoder:     CLIPEncoder = Depends(get_encoder),
-    index                    = Depends(get_index),
-    image_paths: list[str]   = Depends(get_image_paths),
+    file:           UploadFile  = File(...),
+    k:              int         = Query(default=TOP_K, ge=1, le=50),
+    min_score:      float       = Query(default=0.0,   ge=0.0, le=1.0),
+    max_score:      float       = Query(default=1.0,   ge=0.0, le=1.0),
+    label_filter:   str | None  = Query(default=None,
+                                        description="Comma-separated labels e.g. dog,cat"),
+    encoder:        CLIPEncoder = Depends(get_encoder),
+    index                       = Depends(get_index),
+    image_paths:    list[str]   = Depends(get_image_paths),
 ) -> SearchResponse:
     """
     Upload a query image, retrieve the top-K most similar images.
@@ -92,48 +135,69 @@ async def search(
       5. Resolve indices to file paths and labels
       6. Return structured JSON
 
-    k: number of results (default from config, max 50).
+    Search with optional metadata filters.
+
+    Query params:
+      k            — number of results (default 10, max 50)
+      min_score    — minimum cosine similarity (default 0.0)
+      max_score    — maximum cosine similarity (default 1.0)
+      label_filter — comma-separated class labels to restrict results
     """
     t_start = time.perf_counter()
+    _metrics["requests_total"] += 1
 
-    # 1. validate and read
+    # validate
     content_type = file.content_type or ""
     if content_type and content_type not in _ALLOWED_TYPES:
+        _metrics["requests_errors"] += 1
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail=f"Unsupported file type '{file.content_type}'. "
-                   f"Accepted: {sorted(_ALLOWED_TYPES)}",
+            detail=f"Unsupported type '{content_type}'. Accepted: {sorted(_ALLOWED_TYPES)}",
         )
-
-    k = max(1, min(k, 50))   # clamp — never allow unbounded searches
 
     raw_bytes = await file.read()
-    if len(raw_bytes) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded file is empty.",
-        )
+    if not raw_bytes:
+        _metrics["requests_errors"] += 1
+        raise HTTPException(status_code=400, detail="Empty file.")
 
-    # 2. decode and preprocess
+    # max 10 MB — reject before attempting PIL decode
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        _metrics["requests_errors"] += 1
+        raise HTTPException(status_code=413, detail="File exceeds 10 MB limit.")
+
+    # decode
     try:
         pil_image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-    except UnidentifiedImageError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not decode image. File may be corrupt.",
-        )
+    except Exception:
+        _metrics["requests_errors"] += 1
+        raise HTTPException(status_code=400, detail="Could not decode image.")
 
-    tensor = _transform(pil_image)              # [3, 224, 224]
-    batch  = tensor.unsqueeze(0)                # [1, 3, 224, 224]
+    # cache lookup
+    h = image_hash(raw_bytes)
+    query_vec = _cache.get(h)
 
-    # 3. encode
-    embedding = encoder.encode(batch)           # [1, 512] normalised
-    query_vec = embedding.squeeze(0).cpu().numpy()  # [512] float32
+    if query_vec is not None:
+        _metrics["cache_hits"] += 1
+        log.info("embedding cache hit", extra={"hash": h})
+    else:
+        _metrics["cache_misses"] += 1
+        tensor = _transform(pil_image).unsqueeze(0)       # [1, 3, 224, 224]
+        embedding = encoder.encode(tensor)                   # [1, 512]
+        query_vec = embedding.squeeze(0).cpu().numpy()       # [512]
+        _cache.set(h, query_vec)
 
-    # 4. search
-    raw_results = retrieve(index, query_vec, image_paths, k=k)
+    # search fetch extra results to absorb post-filter losses
+    fetch_k = min(k * 3, len(image_paths))
+    raw_results = retrieve(index, query_vec, image_paths, k=fetch_k)
 
-    # 5. build response
+    # metadata filters
+    allowed_labels = (
+        {l.strip() for l in label_filter.split(",")}
+        if label_filter else None
+    )
+    filtered = apply_filters(raw_results, allowed_labels, min_score, max_score)[:k]
+
+    # build response
     results = [
         SearchResult(
             rank=r.rank,
@@ -142,13 +206,23 @@ async def search(
             score=round(r.score, 4),
             label=Path(r.image_path).parent.name,
         )
-        for r in raw_results
+        for r in filtered
     ]
 
-    query_time_ms = (time.perf_counter() - t_start) * 1000
+    latency_ms = (time.perf_counter() - t_start) * 1000
+    _metrics["latency_sum_ms"] += latency_ms
+
+    log.info("search complete", extra={
+        "query_file":   file.filename,
+        "k":          k,
+        "returned":   len(results),
+        "latency_ms": round(latency_ms, 2),
+        "cache_hit":  query_vec is not None,
+        "filters":    {"label": label_filter, "min_score": min_score},
+    })
 
     return SearchResponse(
-        query_time_ms=round(query_time_ms, 2),
+        query_time_ms=round(latency_ms, 2),
         results=results,
     )
 
@@ -168,20 +242,8 @@ def get_image(
     to a signed S3/GCS URL instead of reading from local disk.
     """
     if image_id < 0 or image_id >= len(image_paths):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"image_id {image_id} out of range [0, {len(image_paths)-1}].",
-        )
-
+        raise HTTPException(status_code=404, detail=f"image_id {image_id} out of range.")
     path = Path(image_paths[image_id])
     if not path.exists():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Image file not found on disk: {path}",
-        )
-
-    return FileResponse(
-        path=str(path),
-        media_type="image/jpeg",
-        filename=path.name,
-    )
+        raise HTTPException(status_code=404, detail=f"File not found: {path}")
+    return FileResponse(str(path), media_type="image/jpeg", filename=path.name)
