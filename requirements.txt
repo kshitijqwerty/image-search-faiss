@@ -1,0 +1,31 @@
+# CLIP
+open-clip-torch
+
+# Vector search
+# CPU build — works on any machine
+faiss-cpu
+
+# GPU build — uncomment if CUDA is available, comment out faiss-cpu above
+# faiss-gpu
+
+# API
+fastapi
+uvicorn[standard]
+python-multipart
+
+# Frontend
+streamlit
+
+# Data / ML utils
+numpy
+pillow
+tqdm
+
+# Notebooks
+jupyterlab
+umap-learn
+matplotlib
+pandas
+
+# Testing
+requests
