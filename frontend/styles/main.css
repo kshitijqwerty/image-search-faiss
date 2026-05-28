@@ -1,0 +1,66 @@
+/* ─────────────────────────────
+   SAFE TEXT COLORS
+───────────────────────────── */
+
+/* base */
+body {
+    color: #e5e7eb;
+}
+
+/* headings */
+h1, h2, h3, h4, h5, h6 {
+    color: #000000 !important;
+}
+
+/* normal streamlit text */
+.stMarkdown,
+.stText,
+p,
+label {
+    color: #000000 !important;
+}
+
+/* muted text */
+small,
+.caption,
+.muted {
+    color: #000000 !important;
+}
+
+/* navbar */
+.nav-title {
+    color: #000000 !important;
+}
+
+.nav-sub {
+    color: #000000 !important;
+}
+
+/* cards */
+.image-title,
+.metric-value,
+.info-val {
+    color: #f9fafb !important;
+}
+
+.image-label {
+    color: #93c5fd !important;
+}
+
+/* scores */
+.score {
+    color: #754405 !important;
+}
+
+/* sidebar */
+[data-testid="stSidebar"] label,
+[data-testid="stSidebar"] p,
+[data-testid="stSidebar"] span {
+    color: #000000 !important;
+}
+
+/* inputs */
+input,
+textarea {
+    color: black !important;
+}

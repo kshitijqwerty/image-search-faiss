@@ -147,6 +147,12 @@ async def search(
     _metrics["requests_total"] += 1
 
     # validate
+    if min_score > max_score:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="min_score cannot exceed max_score"
+        )
+
     content_type = file.content_type or ""
     if content_type and content_type not in _ALLOWED_TYPES:
         _metrics["requests_errors"] += 1
@@ -158,25 +164,29 @@ async def search(
     raw_bytes = await file.read()
     if not raw_bytes:
         _metrics["requests_errors"] += 1
-        raise HTTPException(status_code=400, detail="Empty file.")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty file.")
 
     # max 10 MB — reject before attempting PIL decode
     if len(raw_bytes) > 10 * 1024 * 1024:
         _metrics["requests_errors"] += 1
-        raise HTTPException(status_code=413, detail="File exceeds 10 MB limit.")
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="File exceeds 10 MB limit.")
 
+    Image.MAX_IMAGE_PIXELS = 50_000_000
     # decode
+    
     try:
         pil_image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-    except Exception:
+    except UnidentifiedImageError or Image.DecompressionBombError:
         _metrics["requests_errors"] += 1
-        raise HTTPException(status_code=400, detail="Could not decode image.")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Could not decode image.")
 
     # cache lookup
     h = image_hash(raw_bytes)
     query_vec = _cache.get(h)
+    cache_hit = False
 
     if query_vec is not None:
+        cache_hit = True
         _metrics["cache_hits"] += 1
         log.info("embedding cache hit", extra={"hash": h})
     else:
@@ -187,15 +197,18 @@ async def search(
         _cache.set(h, query_vec)
 
     # search fetch extra results to absorb post-filter losses
-    fetch_k = min(k * 3, len(image_paths))
+    fetch_k = min(max(k * 5, 50), len(image_paths))
     raw_results = retrieve(index, query_vec, image_paths, k=fetch_k)
 
     # metadata filters
     allowed_labels = (
-        {l.strip() for l in label_filter.split(",")}
+        {l.strip().lower() for l in label_filter.split(",")}
         if label_filter else None
     )
-    filtered = apply_filters(raw_results, allowed_labels, min_score, max_score)[:k]
+    filtered = apply_filters(raw_results, allowed_labels, min_score, max_score)
+
+    filtered.sort(key=lambda x: x.score, reverse=True)
+    filtered = filtered[:k]
 
     # build response
     results = [
@@ -217,7 +230,7 @@ async def search(
         "k":          k,
         "returned":   len(results),
         "latency_ms": round(latency_ms, 2),
-        "cache_hit":  query_vec is not None,
+        "cache_hit":  cache_hit,
         "filters":    {"label": label_filter, "min_score": min_score},
     })
 
@@ -242,8 +255,8 @@ def get_image(
     to a signed S3/GCS URL instead of reading from local disk.
     """
     if image_id < 0 or image_id >= len(image_paths):
-        raise HTTPException(status_code=404, detail=f"image_id {image_id} out of range.")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"image_id {image_id} out of range.")
     path = Path(image_paths[image_id])
     if not path.exists():
-        raise HTTPException(status_code=404, detail=f"File not found: {path}")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"File not found: {path}")
     return FileResponse(str(path), media_type="image/jpeg", filename=path.name)

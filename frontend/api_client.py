@@ -67,43 +67,104 @@ def health() -> HealthStatus:
         )
 
 
-def search(image_bytes: bytes, filename: str, k: int = 10) -> SearchResponse:
+def search(
+    image_bytes: bytes,
+    filename: str,
+    k: int = 10,
+    min_score: float = 0.0,
+    max_score: float = 1.0,
+    labels: list[str] | None = None,
+) -> SearchResponse:
     """
     Upload a query image and retrieve similar images.
 
     Args:
-        image_bytes: raw bytes of the uploaded image.
-        filename:    original filename — used to infer MIME type.
-        k:           number of results to return.
+        image_bytes: raw bytes of uploaded image
+        filename: original filename
+        k: number of results
+        min_score: minimum similarity threshold
+        max_score: maximum similarity threshold
+        labels: optional label filters
 
     Raises:
-        RuntimeError: on non-200 response or network failure.
+        RuntimeError: on API/network failure
     """
     import mimetypes
+
+    # validation
+    if not image_bytes:
+        raise RuntimeError("Empty image upload.")
+    if min_score > max_score:
+        raise RuntimeError("min_score cannot exceed max_score.")
+
     mime, _ = mimetypes.guess_type(filename)
-    mime    = mime or "image/jpeg"
+    mime = mime or "image/jpeg"
+
+    # request params
+    params = {
+        "k": k,
+        "min_score": min_score,
+        "max_score": max_score,
+    }
+    if labels:
+        params["label_filter"] = ",".join(labels)
+
+    # API request
 
     try:
         r = requests.post(
             f"{API_BASE}/search",
-            files={"file": (filename, image_bytes, mime)},
-            params={"k": k},
+            files={
+                "file": (
+                    filename,
+                    image_bytes,
+                    mime,
+                )
+            },
+            params=params,
             timeout=TIMEOUT,
         )
     except (ConnectionError, Timeout) as exc:
         raise RuntimeError(
-            "Could not reach the API server. "
+            "Could not reach API server. "
             "Make sure `python main.py` is running."
         ) from exc
 
-    if r.status_code != 200:
-        detail = r.json().get("detail", r.text)
-        raise RuntimeError(f"API error {r.status_code}: {detail}")
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Network error: {exc}") from exc
 
-    data = r.json()
+    # error response
+    if r.status_code != 200:
+        try:
+            detail = r.json().get("detail", r.text)
+        except Exception:
+            detail = r.text
+
+        raise RuntimeError(
+            f"API error {r.status_code}: {detail}"
+        )
+
+    # parse JSON
+    try:
+        data = r.json()
+
+    except ValueError as exc:
+        raise RuntimeError(
+            "API returned invalid JSON response."
+        ) from exc
+
+    # response validation
+    if "results" not in data:
+        raise RuntimeError(
+            "Malformed API response: missing `results`."
+        )
+
     return SearchResponse(
-        query_time_ms=data["query_time_ms"],
-        results=[SearchResult(**item) for item in data["results"]],
+        query_time_ms=data.get("query_time_ms", 0.0),
+        results=[
+            SearchResult(**item)
+            for item in data["results"]
+        ],
     )
 
 
